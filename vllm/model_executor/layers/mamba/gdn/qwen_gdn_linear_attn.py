@@ -1179,6 +1179,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         if self.speculative_config is not None:
             logger.info_once("GDN spec decode kernel: %s", self.gdn_decode_kernel)
+        # The packed op reads the output gate in place and leaves padding rows
+        # alone. ReplaySSM's verify kernel zeroes padded requests itself, so on
+        # ROCm it needs neither the gate copy nor the zero fill of the AITER op.
+        self.use_packed_spec_decode = self.enable_fused_gdn_spec_decode or (
+            current_platform.is_rocm()
+            and self.speculative_config is not None
+            and self.cache_config.use_replayssm
+            and not gqa_interleaved_layout
+        )
         # Cached-decode kernel (reuses the engine-level mamba_* flags). When
         # enabled, the GDN page adds the d/k/g rings and the int32 ring trackers
         # (ring_start, num_committed), and the non-spec decode branch decodes
@@ -1692,7 +1701,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if (
             GDN_AITER_TRITON_AVAILABLE
             and self.beta_scale == 1.0
-            and not self.enable_fused_gdn_spec_decode
+            and not self.use_packed_spec_decode
         ):
             num_tokens = hidden_states.size(0)
             projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
@@ -1782,7 +1791,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
 
         use_fused_gdn_spec_decode = (
-            self.enable_fused_gdn_spec_decode
+            self.use_packed_spec_decode
             and hidden_states.dtype == torch.bfloat16
             and self.norm.weight.dtype in (torch.bfloat16, torch.float32)
         )

@@ -14,7 +14,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from vllm.model_executor.layers.mamba.ops import gdn_replayssm
+from vllm.model_executor.layers.mamba.ops import gdn_replayssm, replayssm_config
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -31,24 +31,38 @@ TOL = {
     torch.float16: (3e-3, 3e-3),
 }
 
-# `gdn_replayssm_verify_variant` values: the whole-tile kernel at each block_v,
-# and the fp32 kernel ("fp32", block_v, block_k, block_k_fold, num_stages).
+# `gdn_replayssm_verify_variant` values: the whole-tile kernel ("tile", block_v,
+# num_warps) and the fp32 kernel ("fp32", block_v, block_k, block_k_fold,
+# num_stages), at the launch configs of CUDA and of CDNA3.
 CASES = [
     # Small fp32 values (v and the state at 1e-3) keep fp32 precision too.
     *(
         pytest.param(torch.float32, variant, v_scale, id=f"fp32-{name}-v{v_scale:g}")
         for name, variant in [
-            ("tile32", ("tile", 32)),
-            ("tile64", ("tile", 64)),
+            ("tile32", ("tile", 32, 4)),
+            ("tile64", ("tile", 64, 4)),
+            ("tile16w1", ("tile", 16, 1)),
+            ("tile64w1", ("tile", 64, 1)),
+            ("tile64w2", ("tile", 64, 2)),
             ("fp32kernel64", ("fp32", 64, 8, 8, 3)),
             ("fp32kernel128", ("fp32", 128, 8, 8, 3)),
+            ("fp32kernel64k32", ("fp32", 64, 32, 8, 1)),
+            ("fp32kernel64k16", ("fp32", 64, 16, 16, 1)),
         ]
         for v_scale in (1.0, 1e-3)
     ),
     *(
-        pytest.param(dtype, ("tile", block_v), 1.0, id=f"{name}-tile{block_v}")
+        pytest.param(dtype, ("tile", bv, warps), 1.0, id=f"{name}-tile{bv}w{warps}")
         for name, dtype in [("bf16", torch.bfloat16), ("fp16", torch.float16)]
-        for block_v in (32, 64, 128)
+        for bv, warps in [
+            (32, 4),
+            (64, 4),
+            (128, 4),
+            (16, 1),
+            (64, 1),
+            (64, 2),
+            (128, 2),
+        ]
     ),
 ]
 
@@ -226,12 +240,22 @@ def _run_spec_decode(state_dtype, T, v_scale, *, extra_capacity=0):
     return out_err, state_err, materialize_err
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA is required")
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() or replayssm_config._is_cdna3()),
+    reason="CUDA or CDNA3 is required",
+)
 @pytest.mark.parametrize("T,extra_capacity", [(2, 0), (4, 0), (8, 0), (4, 4)])
 @pytest.mark.parametrize(("state_dtype", "variant", "v_scale"), CASES)
 def test_gdn_replayssm_spec_decode_matches_recurrence(
     monkeypatch, state_dtype, variant, v_scale, T, extra_capacity
 ):
+    if (
+        T == 2
+        and variant[:2] == ("tile", 128)
+        and state_dtype != torch.float32
+        and replayssm_config._is_cdna3()
+    ):
+        pytest.skip("this tile needs 65 KiB of LDS, CDNA3 has 64 and never uses it")
     monkeypatch.setattr(
         gdn_replayssm, "gdn_replayssm_verify_variant", lambda *args: variant
     )
@@ -242,3 +266,46 @@ def test_gdn_replayssm_spec_decode_matches_recurrence(
     assert out_err < out_tol, f"outputs: {out_err:.2e}"
     assert state_err < state_tol, f"checkpoint and ring rows: {state_err:.2e}"
     assert materialize_err < state_tol, f"materialized states: {materialize_err:.2e}"
+
+
+def _verify_variant(num_state_heads, query_len=4, state_fp32=True, head_dim=128):
+    return replayssm_config.get_replayssm_config(
+        "gdn_verify",
+        num_state_heads=num_state_heads,
+        head_k_dim=head_dim,
+        head_v_dim=head_dim,
+        query_len=query_len,
+        state_fp32=state_fp32,
+    )
+
+
+@pytest.mark.parametrize(
+    ("heads", "query_len", "state_fp32", "expected"),
+    [
+        (32, 4, True, ("tile", 16, 1)),
+        (128, 4, True, ("tile", 64, 1)),
+        (512, 4, True, ("fp32", 64, 32, 8, 1)),
+        (2048, 3, True, ("fp32", 64, 16, 16, 1)),
+        (2048, 8, True, ("tile", 64, 2)),
+        # The CUDA config needs 65 KiB of LDS here; CDNA3 has 64.
+        (2048, 2, False, ("tile", 16, 1)),
+        (2048, 4, False, ("tile", 64, 1)),
+        (2048, 5, False, ("tile", 128, 2)),
+    ],
+)
+def test_cdna3_launch_config(monkeypatch, heads, query_len, state_fp32, expected):
+    monkeypatch.setattr(replayssm_config, "_is_blackwell", lambda: False)
+    monkeypatch.setattr(replayssm_config, "_is_cdna3", lambda: True)
+    assert _verify_variant(heads, query_len, state_fp32) == expected
+    # Other head sizes were not measured and keep the default tiers.
+    assert _verify_variant(32, head_dim=64) == ("tile", 32, 4)
+
+
+def test_other_gpus_keep_the_default_launch_config(monkeypatch):
+    monkeypatch.setattr(replayssm_config, "_is_blackwell", lambda: False)
+    monkeypatch.setattr(replayssm_config, "_is_cdna3", lambda: False)
+    assert _verify_variant(32) == ("tile", 32, 4)
+    assert _verify_variant(128) == ("tile", 64, 4)
+    assert _verify_variant(512) == ("fp32", 64, 8, 8, 3)
+    assert _verify_variant(2048) == ("fp32", 128, 8, 8, 3)
+    assert _verify_variant(2048, state_fp32=False) == ("tile", 128, 4)

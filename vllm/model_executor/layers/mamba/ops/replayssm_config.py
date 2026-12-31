@@ -25,6 +25,15 @@ def _is_blackwell() -> bool:
         return False
 
 
+@functools.cache
+def _is_cdna3() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import get_cdna_version
+
+    return get_cdna_version() == 3
+
+
 def _dstate_tile(dstate: int, tile: int) -> int:
     return max(16, min(tile, triton.next_power_of_2(dstate)))
 
@@ -99,6 +108,25 @@ GDN_VERIFY_TILE_TIERS = {
     True: ((64, 32), (None, 64)),
     False: ((64, 32), (128, 64), (None, None)),
 }
+GDN_VERIFY_TILE_WARPS = 4
+# CDNA3 verify variants, keyed on (fp32 state, tokens per row rounded up to a
+# power of two), tuned on MI300X from 32 to 8192 verify rows x value heads. A
+# warp is 64 lanes there, so four of them mostly idle on these tiles. The
+# 128-wide bf16 tile with two tokens does not fit in the 64 KiB of LDS at all.
+_CDNA3_FP32_TIERS = (
+    (64, ("tile", 16, 1)),
+    (511, ("tile", 64, 1)),
+    (1023, ("fp32", 64, 32, 8, 1)),
+    (None, ("fp32", 64, 16, 16, 1)),
+)
+GDN_VERIFY_CDNA3_TIERS = {
+    (True, 2): _CDNA3_FP32_TIERS,
+    (True, 4): _CDNA3_FP32_TIERS,
+    (True, 8): ((None, ("tile", 64, 2)),),
+    (False, 2): ((None, ("tile", 16, 1)),),
+    (False, 4): ((64, ("tile", 16, 1)), (None, ("tile", 64, 1))),
+    (False, 8): ((511, ("tile", 64, 2)), (None, ("tile", 128, 2))),
+}
 
 
 def _tier(tiers, num_state_heads):
@@ -111,14 +139,18 @@ def _tier(tiers, num_state_heads):
 def _gdn_verify(
     is_blackwell, num_state_heads, head_k_dim, head_v_dim, query_len, state_fp32
 ):
+    # The CDNA3 variants were tuned on 128-wide heads.
+    if _is_cdna3() and head_k_dim == head_v_dim == 128 and query_len <= 8:
+        tokens = max(triton.next_power_of_2(query_len), 2)
+        return _tier(GDN_VERIFY_CDNA3_TIERS[(state_fp32, tokens)], num_state_heads)
     # The fp32 kernel reads the history keys in K chunks of 16.
     if state_fp32 and query_len <= GDN_VERIFY_FP32_MAX_TOKENS and head_k_dim >= 16:
         cfg = _tier(GDN_VERIFY_FP32_TIERS[is_blackwell], num_state_heads)
         if cfg is not None:
             block_v, block_k, block_k_fold, num_stages = cfg
             return ("fp32", min(block_v, head_v_dim), block_k, block_k_fold, num_stages)
-    tiers = GDN_VERIFY_TILE_TIERS[state_fp32]
-    return ("tile", min(_tier(tiers, num_state_heads) or head_v_dim, head_v_dim))
+    block_v = _tier(GDN_VERIFY_TILE_TIERS[state_fp32], num_state_heads) or head_v_dim
+    return ("tile", min(block_v, head_v_dim), GDN_VERIFY_TILE_WARPS)
 
 
 # Materialize kernels (GDN and Mamba2) run a persistent grid capped per compute
@@ -205,7 +237,7 @@ def get_replayssm_config(kernel: str, **shape) -> tuple:
     heads; for "gdn_verify", `num_state_heads` = verify rows x value heads,
     `head_k_dim`, `head_v_dim`, `query_len` = tokens per row and `state_fp32`,
     returning `("fp32", block_v, block_k, block_k_fold, num_stages)` or
-    `("tile", block_v)`); hardware is auto-detected.
+    `("tile", block_v, num_warps)`); hardware is auto-detected.
     """
     bw = _is_blackwell()
     if kernel == "mamba2_output_only":
